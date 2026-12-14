@@ -1,0 +1,116 @@
+name: Compilar APK 64-bit (Exynos Otimizado)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Baixar arquivos do repositório
+        uses: actions/checkout@v4
+
+      - name: Preparar projeto (extrai ZIP automaticamente)
+        id: prep
+        run: |
+          if [ -f "package.json" ]; then
+            echo "project_dir=." >> "$GITHUB_OUTPUT"
+          else
+            ZIP_FILE=$(ls -t *.zip 2>/dev/null | head -n 1 || true)
+            if [ -z "$ZIP_FILE" ]; then
+              echo "ERRO: Envie o arquivo street-rush-3d-exynos64-otimizado.zip para a raiz do repositório."
+              exit 1
+            fi
+            echo "Extraindo $ZIP_FILE..."
+            mkdir -p _proj
+            unzip -q "$ZIP_FILE" -d _proj
+            PKG_PATH=$(find _proj -maxdepth 3 -name "package.json" | head -n 1)
+            if [ -z "$PKG_PATH" ]; then
+              echo "ERRO: package.json não encontrado dentro de $ZIP_FILE."
+              exit 1
+            fi
+            echo "project_dir=$(dirname "$PKG_PATH")" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configurar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Configurar Java 21 (JDK)
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Configurar Android SDK (API 37 ou mais recente disponível)
+        id: sdk
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER=$(find "$SDK_ROOT" -name sdkmanager 2>/dev/null | head -n 1)
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+
+          TARGET_API=""
+          for API in 37 36 35; do
+            if [ -d "$SDK_ROOT/platforms/android-$API" ]; then
+              TARGET_API="$API"
+              break
+            fi
+            if yes | "$SDKMANAGER" "platforms;android-$API" >/dev/null 2>&1; then
+              TARGET_API="$API"
+              break
+            fi
+          done
+          TARGET_API="${TARGET_API:-35}"
+          echo "target_api=$TARGET_API" >> "$GITHUB_OUTPUT"
+          echo "Compilando com Android SDK API $TARGET_API"
+
+      - name: Instalar Capacitor 7, Three.js offline e aplicar patch Exynos 64-bit
+        working-directory: ${{ steps.prep.outputs.project_dir }}
+        env:
+          ANDROID_TARGET_SDK: ${{ steps.sdk.outputs.target_api }}
+        run: |
+          npm install
+          if [ ! -d "android" ]; then
+            npx cap add android
+          fi
+          node scripts/patch-android.js
+          npx cap sync android
+          chmod +x android/gradlew
+
+      - name: Compilar APK 64-bit assinado (arm64-v8a)
+        working-directory: ${{ steps.prep.outputs.project_dir }}
+        run: |
+          mkdir -p out-apk
+          keytool -genkeypair -v \
+            -keystore release.jks \
+            -storetype JKS \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass streetrush64 -keypass streetrush64 \
+            -alias streetrush \
+            -dname "CN=StreetRush3D, OU=Mobile, O=StreetRush, L=Angra, S=RJ, C=BR"
+
+          cd android
+          if ./gradlew assembleRelease \
+            -Pandroid.injected.signing.store.file="$PWD/../release.jks" \
+            -Pandroid.injected.signing.store.password=streetrush64 \
+            -Pandroid.injected.signing.key.alias=streetrush \
+            -Pandroid.injected.signing.key.password=streetrush64 \
+            && [ -f app/build/outputs/apk/release/app-release.apk ]; then
+            cp app/build/outputs/apk/release/app-release.apk ../out-apk/StreetRush3D-Exynos64-Otimizado.apk
+          else
+            ./gradlew assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk ../out-apk/StreetRush3D-Exynos64-Debug.apk
+          fi
+          ls -lh ../out-apk/
+
+      - name: Disponibilizar APK pronto para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: StreetRush3D-Exynos64-Otimizado-APK
+          path: ${{ steps.prep.outputs.project_dir }}/out-apk/*.apk
+          retention-days: 30
